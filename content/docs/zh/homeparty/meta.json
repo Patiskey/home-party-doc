@@ -1,0 +1,10 @@
+{
+  "title": "HomeParty",
+  "description": "纯底层零特权接入须知与 Baseline 适配记录",
+  "root": true,
+  "pages": [
+    "index",
+    "---Baseline 接入详解---",
+    "rax"
+  ]
+}

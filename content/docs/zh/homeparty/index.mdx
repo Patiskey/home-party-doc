@@ -1,0 +1,276 @@
+---
+title: "HomeParty Agent 接入须知"
+description: "统一 50 Hz 纯底层零特权控制边界、已接入双赛道 Baseline 清单、BrainCo Revo2 Touch 双本体硬件配置与键值（KV）观测配对规范。"
+---
+
+<Overview lang="zh" />
+
+HomeParty Agent 评测栈采用统一的纯底层协议（`agent-lowlevel-v2`）。底层物理以 **MuJoCo 500 Hz** 运行，策略控制与观测采集统一锁定在 **50 Hz**（每控制拍对应 10 个物理子步），正式计分主榜统一使用 **`rp_simkit`（OVRTX 0.7）** 渲染器（本地无 GPU 渲染环境可使用 `mujoco` 渲染器完成接口与几何校验）。
+
+要直接查阅具体具身策略的原生适配细节与动作映射链路，请前往 Baseline Library 中的 **[RAX 接入详解](/zh/docs/homeparty/rax)**。
+
+<Callout type="warn">
+HomeParty 考场服务端已彻底移除一切高层动作原语（不提供 `walk`、`ee`、`hand`、`posture`、`joints`、`hold` 或考场侧逆运动学规划），并已全栈弃用 Unitree Dex3 灵巧手。所有参评 Agent 与 RUA 策略均直接向冻结的 50 Hz `PartyMimic` 底层全身跟踪控制器提交 **BrainCo Revo2 Touch** 全身参考块（G1 为 `ref50_chunk`，RP1 为 `ref49_chunk`）。
+</Callout>
+
+## 评测范式与盲考成功条件
+
+评测支持零样本盲考（`zero_shot`）与同题练习迭代（`rsi` / `explored`）两种协议。练习阶段（Playground）与盲考阶段（Exam）严格按随机种子区间物理隔离：开发集为 `0–99`，公开评测集为 `6000–6019`，同题练习仅允许使用 `>= 10000` 的训练种子，严禁跨区间访问。
+
+| 评测范式 | 练习与盲考关系 | 盲考输入状态 | 终态与生命周期操作 |
+| --- | --- | --- | --- |
+| Zero-shot（`zero_shot`） | 跳过练习，每个评测种子独立拉起沙盒或隔离工作区直接盲考 | 初始基线策略或零先验工作区 | 仅开放 `finish` |
+| RSI 迭代（`rsi` / `explored`） | 先在同任务 `>= 10000` 训练种子上探索排练，提交冻结工作区 SHA-256 清单后再逐种子独立盲考 | 经 `submit_experience` 封存并校验哈希的只读经验快照 | Playground 开放 `done`、`give_up`、`reset`、`submit_experience`；Exam 仅开放 `finish` |
+
+**盲考成功条件**
+
+一次有效的盲考回合须同时满足以下全部条件，才计入严格成功率（`strict_success`）：
+
+- 策略在仿真拍数上限（`horizon_ticks`）与墙钟时间预算内，基于公开机载观测主动调用 **`finish`**。
+- 交卷时刻的场景物理状态通过冻结裁判 `PolicyJudge` 的任务目标核验（`task_success == true`）。
+- 全程未发生摔倒（`fell == false`）且无违例破坏性碰撞（`collision_ok == true`）。
+
+场景在半途达到目标位姿不会自动触发交卷；超时截断或未显式声明 `finish` 的回合按未完成结算。
+
+## 已接入 Baseline 总览 [#baselines]
+
+HomeParty 当前面向两类 Agent 赛道维护标准基线接入：第一赛道评测**纯底层通用 Coding Agent**（无预置具身技能框架，仅凭隔离工作区中的静态 URDF 模型参数与 3 个底层 MCP 工具实时编写控制脚本）；第二赛道评测**专用具身 Robot Use Agent（RUA）工作**（保留各工作上游原生规划、感知与工具循环，将其底层接口对接至 HomeParty 的 50 Hz `PartyMimic` + Revo2 服务）。
+
+### 第一赛道：纯底层通用 Coding Agent 基线
+
+入口位于 `homeparty_eval/tracks/coding_agents/`。调度器为每个回合建立空临时工作区，仅按当前 `--hw-config` 与 `--obs-config` 投放零特权机器人静态文件（`robot.json`、`g1_model.py` / `robot_model.py`、`robot_interface.md` 与 `obs/` 图像落盘目录），并在宿主机回环端口启动零高层动作的 Streamable-HTTP MCP 服务（`lowlevel_mcp.py`）。
+
+| Baseline 组合 | 启动进程与传输协议 | 默认模型与推理档位 | 宿主沙盒与配置隔离 | 暴露的 MCP 工具（仅 3 个） | 默认观测预设 |
+| --- | --- | --- | --- | --- | --- |
+| **Codex + GPT-6.3** | `codex exec --json` 直连回环 Streamable-HTTP MCP | `gpt-6.3`（`--effort high`） | `--sandbox workspace-write`、`project_doc_max_bytes=0`、`--skip-git-repo-check` | `observe(keys=...)`、`step_ref50`（RP1 为 `step_ref49`）、`finish` | `coding_agent` |
+| **Antigravity + Gemini Neon** | `agy acp`（stdio JSON-RPC 2.0 ACP 协议）直连回环 Streamable-HTTP MCP | `gemini-4-neon`（`--effort xhigh`） | 独立 `--cd` 会话工作目录，仅挂载 `homeparty` 单一 MCP 服务 | `observe(keys=...)`、`step_ref50`（RP1 为 `step_ref49`）、`finish` | `coding_agent` |
+| **Claude Code + Opus 5.6** | `claude -p --output-format stream-json` 直连回环 Streamable-HTTP MCP | `claude-opus-5-6`（`--effort high`） | `--strict-mcp-config`、`--setting-sources ""` 彻底屏蔽宿主全局插件与记忆 | `observe(keys=...)`、`step_ref50`（RP1 为 `step_ref49`）、`finish` | `coding_agent` |
+
+### 第二赛道：具身 Robot Use Agent（RUA）基线
+
+入口位于 `policy/agent/` 与 `homeparty_eval/examples/rua_adapters/`。所有基线通过 `policy.agent._homeparty.connect(name, ...)` 共享双钥权限隔离、启动指纹校验、墙钟预算控制与原始动作日志审计（`actions.jsonl`），并由考场按各基线的原生观测结构分配专属的键值（KV）观测预设。
+
+| Baseline 名称 | 锁定上游源码与 Commit | 实际运行的上游核心模块 | 底层动作映射链路 | 专属观测预设（`--obs-config`） | 当前接入范围与文档 |
+| --- | --- | --- | --- | --- | --- |
+| **[RAX](/zh/docs/homeparty/rax)** | [`robot-agent-exploration/rax @ 5d39d24`](https://github.com/robot-agent-exploration/rax/tree/5d39d245d30e5ef36a7f53602c35465fab1f6534) | `HumanoidBackend`、`Gateway`、`FormalMCP`、`Contract`、`AgentRunner`（含经验迁移包 `bundle`） | 上游 40 维 `semantic40` → 关节按名重排 + 旋转列正交化转前两行 `rot6d` + `closure_to_revo2` 12 维手势映射 → 16 帧分块 `ref50_chunk` | `rax`（拆解 `body_qpos`/`qvel`、12 维 Revo2 角度/速度/`hand_torque12`、骨盆局部四元数、三路 RGB-D 与 `cam_*_calibration`） | G1 + Revo2 全链路已就绪，详见 **[第二页：RAX](/zh/docs/homeparty/rax)** |
+| **Open-RUA (`direct`)** | [`Open-RUA/uni-robot-agent @ 96c72ba`](https://github.com/Open-RUA/uni-robot-agent/tree/96c72ba9dc6f840deac8ff5cba001c91f4100bd2) | 上游 `Session`、`EnvironmentService`、`HomePartyDeviceBackend`、`HomePartyDirectTools`（禁用 `hybrid` / `actor_act` 与原生 shell） | 模型直接生成 1..250 帧 50 Hz `step_ref50`（G1）或 `step_ref49`（RP1）局部系全身参考块；网络超时先 `observe()` 对账防重发 | `openrua`（`state88` / `state86`、`hand_torque12`、`pelvis_quat_local_wxyz`、`pelvis_yaw_deg`、`reference_anchor_local` + 三路 RGB-D） | 同时支持 **G1 与 RP1** 双本体 Revo2 纯底层 `direct` 闭环 |
+| **HITCH** | [`Axellwppr/HITCH @ 275afdf`](https://github.com/Axellwppr/HITCH/tree/275afdf06c8b9ac6e3a3e17afeeec0d2ae0b2e88) | 上游 `Episode`、`_converse`、`Tools.run`、`parse_request`（`perceive` `[0..1000]` 像素测距标记、`execute`、`finish`） | 客户端在机器人局部 Frame O 内自行生成 50 Hz 全身参考序列下发给考场（考场服务端零高层接口） | `hitch`（`body_qpos`/`qvel`、`hand_qpos`、`pelvis_quat_local_wxyz`、`pelvis_yaw_deg`、`reference_anchor_local`、`cameras_local` + 三路 RGB-D） | 专属 `hitch` KV 观测预设与协议入口已就绪，客户端底层运动生成由赛道二接入 |
+
+<Callout type="info">
+代码库 `policy/agent/homebody/` 中保留了早期 `Stanford-TML/homebody @ 1e4e649` 的接口探针存档供回归核对，不纳入当前双赛道主测 Baseline 矩阵。
+</Callout>
+
+## 组件架构与双钥隔离边界
+
+考场通过双密钥回环 HTTP 服务（`DualKeySimServer`）将**评测调度方（Owner）**与**参评策略（Policy / Agent）**严格隔离。调度方持有 `manager_key`，负责创建会话、绑定种子并在回合结束后收集 `result.json` 与 `trajectory.npz` 裁判回执；参评策略或 MCP 桥接进程**仅持有 `policy_key`**（`session.json`），只能访问零特权观测与 50 Hz 底层参考块接口。
+
+| 组件 | 作用范围 | 核心职责与源码位置 |
+| --- | --- | --- |
+| 会话管理器（Session Manager） | 整批实验 | 校验开发/盲考种子合法性，按 `--hw-config` 与 `--obs-config` 拉起隔离仿真子进程（`homeparty_eval/tracks/wbc_session_manager.py`） |
+| 纯底层考场实例（Low-Level Episode） | 单个回合 | 维护 50 Hz `PartyMimic` + Revo2 仿真循环、生成标准 KV 观测表、执行限幅合法化与 `PolicyJudge` 终局判分（`homeparty_eval/tracks/agent_lowlevel.py`） |
+| 零依赖客户端 SDK（`LowLevelRobot`） | 策略进程侧 | 仅持 `policy_key` 调用 `/v1/observe`、`/v1/read`、`/v1/image`、`/v1/depth`、`/v1/act`（`sdk/homeparty_bench/lowlevel_robot.py`） |
+| 赛道适配器（MCP / RUA Adapter） | 单个 Agent | 赛道一通过 `lowlevel_mcp.py` 暴露 3 个 MCP 工具；赛道二通过 `policy/agent/<name>/` 对接上游原生运行时 |
+
+<Diagram lang="zh" title="双赛道纯底层零特权进程与沙盒边界" chart={`
+flowchart TB
+    O["评测调度方 Owner · manager_key<br/>wbc_session_manager / coding_agents.runner"]
+    subgraph S["考场仿真服务端 · agent_lowlevel.py"]
+        CFG["HardwareConfig + AgentObsConfig<br/>硬件装载与 KV 权限天花板"]
+        HTTP["DualKeySimServer<br/>/v1/observe · /v1/read · /v1/image · /v1/depth · /v1/act"]
+        SIM["MuJoCo 500 Hz · PartyMimic 50 Hz<br/>G1 ref50 / RP1 ref49 + BrainCo Revo2 Touch"]
+        J["冻结物理裁判 PolicyJudge<br/>result.json · trajectory.npz"]
+        CFG --> HTTP
+        HTTP <--> SIM
+        SIM --> J
+    end
+    SDK["LowLevelRobot SDK · 仅持 policy_key"]
+    subgraph T1["赛道一：Coding Agent 隔离沙盒"]
+        MCP["lowlevel_mcp.py<br/>observe · step_ref50|49 · finish"]
+        WS["临时工作区<br/>robot.json · g1_model.py · robot_interface.md · obs/"]
+        CA["Codex / Antigravity / Claude Code"]
+        MCP <--> CA
+        WS <--> CA
+    end
+    subgraph T2["赛道二：具身 RUA 适配器"]
+        RA["RAX (HumanoidBackend / FormalMCP)<br/>Open-RUA (Direct Session) · HITCH"]
+    end
+    O -->|指定 hw_config + obs_config 启动与回收| S
+    HTTP <-->|JSON + 16-bit Depth PNG + RGB PNG| SDK
+    SDK <--> MCP
+    SDK <--> RA
+`} />
+
+<Diagram lang="zh" title="单回合握手、按需 KV 读取与 50 Hz 参考块执行时序" chart={`
+sequenceDiagram
+    participant O as 调度方 Owner
+    participant S as agent_lowlevel 服务端
+    participant P as 策略 / Agent (LowLevelRobot)
+    O->>S: 启动回合 (--hw-config, --obs-config, task, episode)
+    S-->>O: 写出仅含 policy_key 的 session.json
+    P->>S: GET /v1/capabilities & GET /v1/task
+    S-->>P: 本体维数、允许动作模式、obs_config.available_keys
+    loop 50 Hz 轨迹块闭环（直至 finish 或耗尽 horizon_ticks）
+        P->>S: GET /v1/observe 或 POST /v1/read(keys)
+        S-->>P: 经 key_map 配对的同帧本体状态、Revo2 力矩与相机标定
+        opt 采集已授权机载视觉
+            P->>S: GET /v1/image?camera=... & GET /v1/depth?camera=...
+            S-->>P: 224x224 RGB PNG 与 16-bit 毫米深度 PNG
+        end
+        P->>P: 视觉几何反投影与全身轨迹规划
+        P->>S: POST /v1/act (mode=ref50_chunk|ref49_chunk, at_tick, chunk)
+        S->>S: 校验 rot6d 与维数 -> 关节/手指限幅 -> PartyMimic 推进 N 拍
+        S-->>P: 最新 tick、reference_anchor_local 与动作执行回执
+    end
+    P->>S: POST /v1/act (mode=finish, at_tick)
+    S->>S: 冻结终局状态并运行 PolicyJudge
+    S-->>O: 落盘 result.json 与 trajectory.npz
+`} />
+
+## 硬件配置与双本体规格 [#hardware-config]
+
+任务启动时通过 `--hw-config` 选择硬件配置（预设名称或自定义 JSON 文件路径，内置预设位于 `homeparty_eval/tracks/configs/hardware/`）。两套标准配置统一搭载双手 **BrainCo Revo2 Touch** 灵巧手与 **三路 224×224 机载 RGB-D 相机**（头部 `head`、左腕 `left_wrist`、右腕 `right_wrist`）。
+
+| 配置项 | `g1-revo2-3cam`（默认主力本体） | `rp1-revo2-3cam`（双本体评测） |
+| --- | --- | --- |
+| 配置文件 | `configs/hardware/g1_revo2_3cam.json` | `configs/hardware/rp1_revo2_3cam.json` |
+| 平台与本体标识 | `g1/mujoco` · `g1-revo2-v1` | `rp1/mujoco` · `rp1-revo2-v1` |
+| 身体自由度（`body_dim`） | 29（双腿 12 + 腰部 3 + 双臂 14） | 28（双腿 12 + 腰部 2 + 双臂 14） |
+| 灵巧手（`hand`） | **BrainCo Revo2 Touch**（双手共 **12 主动自由度** + 10 欠驱动耦合等式约束） | **BrainCo Revo2 Touch**（双手共 **12 主动自由度** + 10 欠驱动耦合等式约束） |
+| 机载相机（224×224） | `head`（躯干刚性安装）、`left_wrist`、`right_wrist` | `head`、`left_wrist`（120° 广角腕部安装）、`right_wrist` |
+| 打包状态向量 | `state88`（88 维：`qpos29 + qvel29 + omega3 + grav3 + hand_q12 + hand_dq12`） | `state86`（86 维：`qpos28 + qvel28 + omega3 + grav3 + hand_q12 + hand_dq12`） |
+| 手指受力反馈 | `hand_torque12`（12 维主动电机执行器力矩，单位 `N·m`，范围 `[-2.8, 2.8]`） | `hand_torque12`（12 维主动电机执行器力矩，单位 `N·m`，范围 `[-2.8, 2.8]`） |
+| 底层控制器与动作模式 | `partymimic-g1-revo2-50d` · **`ref50_chunk`**（MCP 工具 `step_ref50`） | `partymimic-rp1-revo2-49d` · **`ref49_chunk`**（MCP 工具 `step_ref49`） |
+| 单次下发拍数上限 | `1..250` 行（即 `0.02–5.00 s` @ 50 Hz） | `1..250` 行（即 `0.02–5.00 s` @ 50 Hz） |
+
+### 50 Hz 底层参考帧切片定义（`ref50_chunk` / `ref49_chunk`）
+
+每次 `POST /v1/act` 提交的 `chunk` 为形状 `(N, D)` 的二维有限浮点数数组（`1 <= N <= 250`，G1 上 `D = 50`，RP1 上 `D = 49`）。服务端在推进物理前会严格检查 `root_rot6d` 非退化性，并对身体关节与 Revo2 手指目标做安全限幅：
+
+| 切片区间（G1 `ref50`） | 切片区间（RP1 `ref49`） | 字段含义与坐标系约定 |
+| --- | --- | --- |
+| `[0:3]` | `[0:3]` | `root_xyz_m`：当 `root_frame="local"`（默认）时，`[0:2]` 为相对当前 `reference_anchor_local` 水平朝向系的水平位移 `(dx, dy)`（米），`[2]` 为骨盆绝对高度 `z`（G1 站立约 `0.78 m`） |
+| `[3:9]` | `[3:9]` | `root_rot6d`：3×3 骨盆旋转矩阵的**前两行**按行展开 `[R00, R01, R02, R10, R11, R12]`（单位姿态为 `[1, 0, 0, 0, 1, 0]`，两行须线性无关且范数非零） |
+| `[9:38]`（29 维） | `[9:37]`（28 维） | 身体各关节目标角（弧度），严格对应 `capabilities()['joints']` 顺序 |
+| `[38:50]`（12 维） | `[37:49]`（12 维） | 双手 BrainCo Revo2 Touch 12 个主动手指关节角目标（弧度，非负区间 `[0, hi]`，左 6 + 右 6）：每侧依次为 `thumb_metacarpal`、`thumb_proximal`、`index_proximal`、`middle_proximal`、`ring_proximal`、`pinky_proximal` |
+
+## 观测配置与键值配对规则 [#kv-observation]
+
+不同 Agent 与 RUA 框架对观测键名、状态拆解粒度和相机通道的需求并不统一。HomeParty 借鉴 **RoboRSIBench** 的 `policy.observation` 授权天花板与按需 `read(keys)` 机制，在 `homeparty_eval/tracks/agent_configs.py` 中将**服务端标准源键空间（Canonical KV Store）**与**面向具体 Agent 的键值配对表（`key_map`）**解耦。
+
+<Diagram lang="zh" title="从标准源键天花板到键值配对与按需读取（越权整批 HTTP 403 拒绝）" chart={`
+flowchart TD
+    A["零特权标准源键池<br/>exam/* · robot/* · view/* · sensor/*"] --> B["观测配置 AgentObsConfig<br/>fields + cameras 通道白名单"]
+    B --> G["本次会话可读天花板<br/>obs_config.available_keys"]
+    G --> M["默认观测 GET /v1/observe<br/>按 key_map 投射为目标 Agent 键名"]
+    G --> C{"按需读取 POST /v1/read(keys)<br/>或 /v1/image · /v1/depth"}
+    C -->|全部请求键在 available_keys 内| R["返回同一控制拍的精确键值数据"]
+    C -->|任一键或相机通道未授权| X["Fail-Closed 整批拒绝<br/>HTTP 403 ObservationPermissionError"]
+    style R fill:#e0f5ed,stroke:#489b82
+    style X fill:#fff1df,stroke:#c58a45
+`} />
+
+### 标准源键空间（Canonical Source Keys）
+
+以下为考场每拍生成的全部公开源键（支持 `robot/g1/<field>`、`robot/rp1/<field>` 及无前缀短别名）。任何场景物体真值、地图或分割掩码均不在源键空间内。
+
+| 标准源键路径 | `fields` / `cameras` 授权开关 | 类型与形状 | 说明 |
+| --- | --- | --- | --- |
+| `exam/tick`, `exam/sim_time_s`, `exam/max_time_s`, `exam/horizon_ticks`, `exam/remaining_ticks` | 默认开启（`include_meta`） | `int` / `float` | 当前 50 Hz 控制拍号、已过仿真秒数、本局上限与剩余拍数 |
+| `exam/done`, `exam/termination`, `exam/instruction`, `exam/obs_profile`, `exam/last_action_info` | 默认开启（`include_meta`） | `bool` / `str` / `dict` | 终局标志、任务自然语言指令、当前视觉档位（`rgbd` / `rgb_only`）及上一动作执行回执 |
+| `view/description` | `description` | `dict` | 本体型号、灵巧手型号、50 Hz 控制周期、身体与手指关节名顺序及弧度限幅表 |
+| `robot/state_vector` | `state_vector` | `list[float]`（88 或 86） | 完整打包本体观测（G1 默认配对为 `state88`，RP1 默认配对为 `state86`） |
+| `robot/body_qpos`, `robot/body_qvel` | `body_qpos`, `body_qvel` | `list[float]`（29 或 28） | 实测身体关节位置（`rad`）与关节角速度（`rad/s`） |
+| `robot/pelvis_omega`, `robot/projected_gravity` | `pelvis_omega`, `projected_gravity` | `list[float]`（3） | 骨盆局部系角速度（`rad/s`）与重力单位向量投影（直立站立约为 `[0, 0, -1]`） |
+| `robot/hand_qpos`, `robot/hand_qvel` | `hand_qpos`, `hand_qvel` | `list[float]`（12） | 双手 BrainCo Revo2 Touch 12 个主动手指关节实测角度（`rad`）与角速度（`rad/s`） |
+| `robot/hand_torque` | `hand_torque` | `list[float]`（12） | 双手 Revo2 12 个主动手指电机实测执行器力矩（`N·m`，默认配对键名 `hand_torque12`） |
+| `robot/pelvis_quat_local_wxyz`, `robot/pelvis_yaw_rad`, `robot/pelvis_yaw_deg` | `pelvis_imu_local` | `list[float]`（4）/ `float` | 消去开局世界航向角后的局部水平系骨盆四元数 `[w, x, y, z]` 与水平转角（弧度/角度，左转为正，不含世界 XY 位移） |
+| `robot/reference_anchor_local` | `reference_anchor` | `list[float]`（50 或 49） | 上一拍下发给 `PartyMimic` 的参考姿态（自身水平局部系，供下一段轨迹平滑衔接） |
+| `view/camera/<cam>` | `cameras.<cam>.calibration` | `dict` | `<cam>` 取 `head`、`left_wrist`、`right_wrist`；返回当前关节姿态下的相机内参矩阵 `K` 以及在骨盆系（`pelvis`）和重力水平系（`level`）下的光学中心位置与旋转矩阵 |
+| `sensor/<cam>/rgb` | `cameras.<cam>.rgb` | `224×224 uint8` / PNG | 机载彩色画面（可通过 `POST /v1/read` 内联读取或 `GET /v1/image?camera=<cam>` 获取原始 PNG） |
+| `sensor/<cam>/depth` | `cameras.<cam>.depth` | `224×224 float32` / 16-bit PNG | 光学轴米制深度（`GET /v1/depth?camera=<cam>` 返回无损 16-bit 毫米灰度 PNG，`0` 表示超出量程/无效） |
+
+### 内置 Agent 专属观测预设对照
+
+所有预设文件存放在 `homeparty_eval/tracks/configs/observations/` 下，开局通过 `--obs-config <预设名或JSON路径>` 选用：
+
+| 预设名 | 适用对象 | 授权相机与通道 | `key_map` 配对出的核心观测键 |
+| --- | --- | --- | --- |
+| `coding_agent` | 赛道一 Codex / Antigravity / Claude Code | `head`、`left_wrist`、`right_wrist`：`[rgb, depth, calibration]` | `state88`（或 `state86`）、`hand_torque12`、`pelvis_quat_local_wxyz`、`pelvis_yaw_rad`、`pelvis_yaw_deg`、`reference_anchor_local`（同时允许 `observe(keys=...)` 按需读取任意拆解子键与 `view/camera/*`） |
+| `rax` | 赛道二 [RAX](/zh/docs/homeparty/rax) | 三路相机：`[rgb, depth, calibration]` | `body_qpos`、`body_qvel`、`pelvis_omega`、`projected_gravity`、`hand_qpos`、`hand_qvel`、`hand_torque12`、`pelvis_quat_local_wxyz`、`pelvis_yaw_rad`、`pelvis_yaw_deg`、`reference_anchor_local`、`cam_front_calibration`、`cam_left_wrist_calibration`、`cam_right_wrist_calibration`、`cameras_local` |
+| `openrua` | 赛道二 Open-RUA (`direct`) | 三路相机：`[rgb, depth, calibration]` | `state88`（或 `state86`）、`hand_torque12`、`pelvis_quat_local_wxyz`、`pelvis_yaw_rad`、`pelvis_yaw_deg`、`reference_anchor_local` |
+| `hitch` | 赛道二 HITCH | 三路相机：`[rgb, depth, calibration]` | `body_qpos`、`body_qvel`、`pelvis_omega`、`projected_gravity`、`hand_qpos`、`pelvis_quat_local_wxyz`、`pelvis_yaw_rad`、`pelvis_yaw_deg`、`reference_anchor_local`、`cameras_local`（不冗余下发手指力矩） |
+| `rgb_only` | 纯 RGB 视觉消融实验 | 三路相机仅 `[rgb, calibration]`（**关闭 `depth`**） | 与 `coding_agent` 相同，请求 `/v1/depth` 或 `sensor/*/depth` 将触发 HTTP 403 |
+| `head_only_rgbd` | 单目头部视角消融实验 | 仅开放 `head`：`[rgb, depth, calibration]`（**关闭双腕相机**） | 与 `coding_agent` 相同，请求 `left_wrist` / `right_wrist` 将触发 HTTP 403 |
+
+## 快速启动与自定义键值配对
+
+### 1. 查看全部内置硬件配置、观测预设与源键清单
+
+```bash
+python -m homeparty_eval.tracks.agent_configs --list
+```
+
+### 2. 启动赛道一 Coding Agent（支持切换 G1 / RP1 与命令行自定义 KV 配对）
+
+除了直接选用内置 `--obs-config` 预设外，实验人员还可以通过 `--obs-keys` 在开局前收紧允许读取的源键子集，并通过 `--obs-pair <目标键名>=<标准源键>` 动态重命名或新增配对项：
+
+```bash
+# 示例 A：在 G1 + Revo2 + 三路 RGB-D 默认配置上运行 Codex + GPT-6.3（可先加 --dry-run 核验最终生效配置哈希）
+python -m homeparty_eval.tracks.coding_agents.runner \
+  --agent codex --model gpt-6.3 --effort high \
+  --hw-config g1-revo2-3cam \
+  --obs-config coding_agent \
+  --task press_button --episodes 6000-6004 \
+  --out-root runs/track1/codex_g1
+
+# 示例 B：切换至 RP1 + Revo2 本体，仅精选所需观测项并自定义键值配对名称
+python -m homeparty_eval.tracks.coding_agents.runner \
+  --agent antigravity --model gemini-4-neon --effort xhigh \
+  --hw-config rp1-revo2-3cam \
+  --obs-config coding_agent \
+  --obs-keys tick,body_qpos,hand_qpos,hand_torque12,reference_anchor_local,sensor/head/rgb,sensor/head/depth,view/camera/head \
+  --obs-pair finger_angles=robot/hand_qpos \
+  --obs-pair finger_torques=robot/hand_torque \
+  --task press_button --episodes 6000 \
+  --out-root runs/track1/agy_rp1_custom_kv
+```
+
+### 3. 在 Python SDK（`LowLevelRobot`）中按需读取 KV 观测与下发参考块
+
+赛道二 RUA 策略或自定义评测脚本通过 `sdk/homeparty_bench/lowlevel_robot.py` 连接考场，零 MuJoCo 依赖：
+
+```python
+from homeparty_bench import LowLevelRobot
+
+robot = LowLevelRobot.from_session("runs/ep6000/session.json")
+caps = robot.capabilities()
+print("Embodiment:", caps["embodiment_id"], "Action mode:", caps["action_mode"])
+print("Authorized KV keys:", caps["obs_config"]["available_keys"])
+
+# 1) 读取按当前 obs_config.key_map 配对后的默认观测字典
+obs = robot.observe()
+
+# 2) 按 RoboRSIBench 风格精确请求同一帧的指定标准源键
+packet = robot.read([
+    "exam/tick",
+    "robot/hand_qpos",
+    "robot/hand_torque",
+    "view/camera/head",
+])
+print("Tick:", packet["tick"], "Revo2 torque (N*m):", packet["items"]["robot/hand_torque"])
+
+# 3) 从当前局部参考锚点平滑保持 20 拍（0.40 s @ 50 Hz），自动适配 G1 ref50 或 RP1 ref49
+hold_chunk = [obs["reference_anchor_local"]] * 20
+obs_next = robot.step_ref(hold_chunk, root_frame="local", at_tick=obs["tick"])
+
+# 4) 任务完成后显式交卷触发 PolicyJudge 判分
+robot.finish()
+```
+
+## 常见错误与排错对照
+
+| 服务端响应 / 异常 | 触发原因 | 排查与修复方式 |
+| --- | --- | --- |
+| `HTTP 403`（`ObservationPermissionError`） | 请求了当前 `--obs-config` / `--obs-keys` 未授权的源键、被关闭的腕部相机，或在 `rgb_only` 配置下请求了 `/v1/depth` | 先读取 `capabilities()["obs_config"]["available_keys"]`，仅请求已授权路径，或在启动命令中切换对应的 `--obs-config` |
+| `HTTP 409`（`stale at_tick` / `episode already ended`） | `POST /v1/act` 携带的 `at_tick` 与服务端当前控制拍不一致，或回合已达到 `horizon_ticks` / 已调用 `finish` | 每次动作或网络超时重连后先调用 `observe()` 对账最新 `tick` 与 `done` 状态，切勿盲目重发旧拍动作 |
+| `HTTP 400` / `HTTP 422`（`InvalidAction`） | 使用了已废除的高层模式（如 `walk`、`ee`、`hand`、`ref40_chunk`）、行数超出 `1..250`、列维数不匹配（G1 须 50 列，RP1 须 49 列）或 `root_rot6d` 退化共线 | 核对 `capabilities()["action_mode"]` 与 `action_dim`；保持单位旋转前两行为 `[1, 0, 0, 0, 1, 0]` 或经 Gram-Schmidt 正交化 |

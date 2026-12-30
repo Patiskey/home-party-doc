@@ -1,0 +1,10 @@
+{
+  "title": "HomeParty",
+  "description": "Pure low-level integration guide & baseline library",
+  "root": true,
+  "pages": [
+    "index",
+    "---Baseline Library---",
+    "rax"
+  ]
+}

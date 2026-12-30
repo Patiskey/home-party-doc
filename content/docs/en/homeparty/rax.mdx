@@ -1,0 +1,97 @@
+---
+title: "RAX"
+description: "Run RAX on HomeParty's pure low-level G1 + BrainCo Revo2 Touch + 3-camera RGB-D server via in-process FormalMCP, optical-to-RAX calibration, and semantic40 -> ref50_chunk conversion."
+---
+
+RAX ([`robot-agent-exploration/rax @ 5d39d24`](https://github.com/robot-agent-exploration/rax/tree/5d39d245d30e5ef36a7f53602c35465fab1f6534)) is integrated in `policy/agent/rax/` as a Track 2 embodied RUA baseline. The adapter subclasses upstream `HumanoidBackend` and wires unmodified upstream `Gateway`, `Contract`, and `FormalMCP` (or `AgentRunner` with a transfer `bundle`) directly to HomeParty's pure low-level `g1-revo2-3cam` server using the tailored `rax` KV observation preset. No external `cuRobo`, segmentation, or grasp GPU servers are used (`external_perception=False`).
+
+<Callout type="warn">
+External perception billing callbacks (`charge` / `refund`) are disabled inside `Gateway` (`PermissionError`), and `Adapter.tools()` filters out `gemini_generate`, exposing strictly zero-privilege onboard humanoid observation, 3-camera `pixel_to_position`, and 50 Hz reference stepping.
+</Callout>
+
+## Version Check & Installation
+
+`policy/agent/rax/__init__.py` pins `robot-agent-exploration/rax` to commit `5d39d245d30e5ef36a7f53602c35465fab1f6534`:
+
+```bash
+uv venv --python 3.12 runs/rua_native/venv
+PY=runs/rua_native/venv/bin/python
+uv pip install --python "$PY" -r policy/agent/_homeparty/requirements.txt
+"$PY" -B -m policy.agent.rax.install
+git -C runs/rua_native/upstreams/rax rev-parse HEAD
+"$PY" -B -m policy.agent._homeparty.g1
+```
+
+## Architecture & Data Flow
+
+<Diagram lang="en" title="RAX KV Observation Pairing, FormalMCP Gateway & semantic40 -> ref50_chunk Pipeline" chart={`
+flowchart TB
+    subgraph Agent["Upstream RAX Runtime (5d39d24 · unmodified)"]
+        AR["AgentRunner + transfer bundle<br/>or external MCP Client"]
+        FM["FormalMCP · JSON-RPC 2.0"]
+        GW["Gateway + Contract(phase='isolated',<br/>benchmark='humanoid', external_perception=False)"]
+        AR <--> FM
+        FM <--> GW
+    end
+    subgraph Adapter["HomeParty RAX Adapter · policy/agent/rax/robots/homeparty/"]
+        HB["Adapter(HumanoidBackend)<br/>status · observe · step · pixel_to_position"]
+        SIM["Simulator<br/>joint reorder · _OPT_TO_RAX_CAM · 16-tick chunking"]
+        CV["convert_to_revo2_50d<br/>column-to-row rot6d + closure_to_revo2(12d)"]
+        HB <--> SIM
+        SIM --> CV
+    end
+    subgraph Server["HomeParty Low-Level Server · agent_lowlevel.py"]
+        KV["rax.json KV Observation Preset<br/>body/hand qpos/qvel + torque12 + 3-cam RGB-D"]
+        PM["PartyMimic (partymimic-g1-revo2-50d)<br/>MuJoCo 500 Hz · BrainCo Revo2 Touch"]
+        KV <--> PM
+    end
+    GW <-->|Audited in rax_mcp.jsonl| HB
+    SIM <-->|LowLevelRobot · policy_key| KV
+    CV -->|POST /v1/act · ref50_chunk (at_tick)| PM
+`} />
+
+## Tailored `rax` KV Observation Mapping
+
+`homeparty_eval/tracks/configs/observations/rax.json` pairs HomeParty's canonical source keys directly to decomposed arrays and per-camera calibration dictionaries:
+
+| Paired Key (`rax.json`) | RAX `packet` Target | Adaptation Detail |
+| --- | --- | --- |
+| `tick`, `sim_time_s` | `step_id`, `sim_time_s` | 50 Hz control tick (enforces stale-frame check in `pixel_to_position`) |
+| `pelvis_quat_local_wxyz` | `proprio.root_orientation_world_wxyz` | Heading-zeroed local pelvis quaternion `[w, x, y, z]` (zero world XY leakage) |
+| `body_qpos`, `body_qvel` | `proprio.joint_positions_rad`, `joint_velocities_rad_s` | Reordered by joint name from HomeParty order into upstream `g1.JOINT_NAMES` (29-d) |
+| `hand_qpos`, `hand_qvel`, `hand_torque12` | `proprio.hand_state` | `hand_model: "BrainCo Revo2 Touch"`, 12 active joint names, positions, velocities, and `applied_torque_Nm` |
+| `/v1/image` & `/v1/depth` (`head`, `left_wrist`, `right_wrist`) | `cam_front`, `cam_left_wrist`, `cam_right_wrist` & `<cam>_depth_m` | 3× 224×224 RGB arrays + 3× float32 metric depth maps decoded from 16-bit mm PNGs |
+| `cam_*_calibration` (`view/camera/*`) | `camera_intrinsics[cam]`, `camera_poses[cam]` | Converts optical axes (`+X right, +Y down, +Z forward`) via `R_rax = R_opt @ _OPT_TO_RAX_CAM` into RAX camera axes (`+X forward, +Y left, +Z up`) |
+
+## `semantic40 -> ref50_chunk` Conversion & 16-Tick Chunking
+
+`convert_to_revo2_50d` and `Simulator.request("chunk_step", ...)` map upstream `(N, 40)` `semantic40` matrices onto HomeParty `(N, 50)` `partymimic-g1-revo2-50d` chunks in four steps:
+
+1. **Column-to-row `root_rot6d`**: Extracts the two 3-D rotation columns `a, b` from `semantic40[:, 3:9].reshape(-1, 3, 2)`, applies Gram-Schmidt orthonormalization (rejecting degenerate norms `< 1e-6` before any motion is sent), forms `[a, b, a × b]`, and flattens the **first two rows** into HomeParty's 6-D row-major `root_rot6d`.
+2. **29-joint name reordering**: Maps `g1.JOINT_NAMES` onto `capabilities()["joints"]`.
+3. **12-D BrainCo Revo2 Touch synergy**: Maps `semantic40[:, 38:40]` (`[left_closure, right_closure]`) through `closure_to_revo2` (`POSES_6["open"]` to `POSES_6["power_close"]`) into `[38:50]`.
+4. **16-tick local chunking**: Splits `rows50` into blocks of at most 16 ticks (0.32 s), verifies `obs["tick"] == self.step_id`, locks `root_z` to `obs["reference_anchor_local"][2]`, transforms via `to_local(block, self.anchor)`, and submits `POST /v1/act` (`mode="ref50_chunk"`, `at_tick=self.step_id`).
+
+## No-Model Probe & Receipt Verification
+
+```python
+from pathlib import Path
+from policy.agent._homeparty import connect
+from policy.agent.rax.robots.homeparty.probe import probe
+
+with connect(
+    "rax",
+    "runs/rax_probe/sim/session.json",
+    Path("runs/rax_probe/rax_out"),
+    task="press_button",
+    episode=0,
+    horizon=2201,
+    hw_config="g1-revo2-3cam",
+    obs_config="rax",
+    renderer="mujoco",
+    depth=True,
+) as adapter:
+    print(probe(adapter))
+```
+
+After a probe or formal run, verify `sim/result.json` (`embodiment_id == "g1-revo2-v1"`, `controller == "partymimic-g1-revo2-50d"`, 6 `ref50_chunk` blocks of `16, 16, 8, 16, 16, 8` ticks + terminal `finish` at tick 80), `rax_out/rax_mcp.jsonl`, `rax_out/actions.jsonl`, and `sim/trajectory.npz`.

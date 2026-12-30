@@ -1,0 +1,244 @@
+---
+title: "RAX"
+description: "在 HomeParty 纯底层 G1 + BrainCo Revo2 Touch + 三路 RGB-D 考场上启动 RAX，对照上游协议查看进程内 FormalMCP、三相机光学反投影与 semantic40 → ref50_chunk 适配细节。"
+---
+
+RAX（[`robot-agent-exploration/rax`](https://github.com/robot-agent-exploration/rax/tree/5d39d245d30e5ef36a7f53602c35465fab1f6534)）是 HomeParty 第二赛道（具身 RUA 赛道）接入的代表性基线。适配器位于 `policy/agent/rax/`，直接继承上游 `HumanoidBackend`，在策略进程内通过无修改的上游 `Gateway`、`Contract` 与 `FormalMCP`（或 `AgentRunner` + 经验迁移包 `bundle`）对接 HomeParty 纯底层考场（`g1-revo2-3cam` + `rax` 专属 KV 观测配置）。整条链路不启动任何外部 `cuRobo`、分割或抓取 GPU 服务（`external_perception=False`），完全依靠机载三路 224×224 标定 RGB-D 反投影、12 维 **BrainCo Revo2 Touch** 关节与电机力矩反馈，以及 50 Hz `semantic40 → ref50_chunk` 全身参考块转换完成感知与控制。
+
+<Callout type="warn">
+HomeParty 考场侧不接收高层运动原语，也不允许策略直接连接外部多模态感知计费接口。适配器在 `Gateway` 中显式关闭外部感知计费回调（`charge` / `refund` 均抛出 `PermissionError`），并在 `tools()` 中过滤掉 `gemini_generate` 等外部感知工具，仅保留纯底层零特权人形观测、三相机像素 3D 反投影与 50 Hz 参考步进。
+</Callout>
+
+## 检查版本与安装入口
+
+RAX 的版本锚点由 `policy/agent/rax/__init__.py` 中的 `PolicySpec` 锁定，上游仓库固定在提交 [`5d39d24`](https://github.com/robot-agent-exploration/rax/tree/5d39d245d30e5ef36a7f53602c35465fab1f6534)，按需挂载上游 `services`、`harness`、`agent_skills`、`agent_blocks` 与 `configs` 模块路径。从 HomeParty 仓库根目录执行以下命令拉取锁定上游并校验本机 G1 依赖清单：
+
+```bash
+uv venv --python 3.12 runs/rua_native/venv
+PY=runs/rua_native/venv/bin/python
+uv pip install --python "$PY" -r policy/agent/_homeparty/requirements.txt
+
+# 拉取锁定版本的 robot-agent-exploration/rax @ 5d39d24 至 runs/rua_native/upstreams/rax
+"$PY" -B -m policy.agent.rax.install
+git -C runs/rua_native/upstreams/rax rev-parse HEAD
+
+# 核对冻结的 PartyMimic ONNX 部署权重 SHA-256 指纹
+"$PY" -B -m policy.agent._homeparty.g1
+```
+
+核对 `rev-parse HEAD` 输出为 `5d39d245d30e5ef36a7f53602c35465fab1f6534`。上游源码只读存放在 `runs/rua_native/upstreams/rax`，HomeParty 侧的全部适配逻辑收敛在 `policy/agent/rax/robots/homeparty/actions.py` 与 `probe.py` 中，不对上游仓库打补丁。
+
+## 会话绑定与两种运行入口
+
+调度方先拉起配置为 `--hw-config g1-revo2-3cam --obs-config rax` 的独立 `agent_lowlevel` 考场实例，再通过 `policy.agent._homeparty.connect("rax", ...)` 将仅含 `policy_key` 的 `session.json` 交给 RAX 适配器。`connect("rax", ...)` 会自动匹配 `rax` 专属 KV 观测预设，并在握手阶段逐项核验平台（`g1/mujoco`）、本体标识（`g1-revo2-v1`）、控制器（`partymimic-g1-revo2-50d`）、50 Hz 频率、画面尺寸（224）与帧号初态（`tick == 0`）。
+
+```python
+from pathlib import Path
+from policy.agent._homeparty import connect
+
+# 方式 A：启动 RAX FormalMCP 进程内 JSON-RPC 2.0 端点（供外部 MCP Agent 或无模型探针驱动）
+with connect(
+    "rax",
+    "runs/rax_ep6000/session.json",
+    Path("runs/rax_ep6000/agent_out"),
+    task="press_button",
+    episode=6000,
+    horizon=2201,
+    hw_config="g1-revo2-3cam",
+    obs_config="rax",
+    renderer="rp_simkit",
+    depth=True,
+) as adapter:
+    with adapter.endpoint() as mcp:
+        tools_reply = mcp.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        print([t["name"] for t in tools_reply["result"]["tools"]])
+
+# 方式 B：传入同任务配置的上游 AgentRunner 与已打包的经验迁移包 bundle 执行正式评测
+# result = adapter.run_episode(runner=rax_agent_runner, bundle=Path("runs/bundles/press_button"))
+```
+
+在 `run_episode(runner=..., bundle=...)` 正式入口中，适配器先核验 `runner.config.task` 与当前考场任务一致、校验 `Contract.from_config(runner.config, isolated=True).tool_names` 与考场授权工具集完全相等，并确认 `bundle/package.json` 存在，随后在墙钟剩余预算内调用 `runner.run(..., mode="formal", gateway=gateway, token=token)`。退出上下文时若回合尚未结束，`connect()` 自动补发一次 `finish()` 触发裁判收尾。
+
+## 整体架构与数据流
+
+<Diagram lang="zh" title="RAX 在 HomeParty 纯底层考场上的观测配对与动作转换链路" chart={`
+flowchart TB
+    subgraph Agent["上游 RAX 运行时 (5d39d24 · 无修改)"]
+        AR["AgentRunner + 迁移包 bundle<br/>或外部 MCP Client"]
+        FM["FormalMCP · JSON-RPC 2.0"]
+        GW["Gateway + Contract(phase='isolated',<br/>benchmark='humanoid', external_perception=False)"]
+        AR <--> FM
+        FM <--> GW
+    end
+    subgraph Adapter["HomeParty RAX 适配层 · policy/agent/rax/robots/homeparty/"]
+        HB["Adapter(HumanoidBackend)<br/>status · observe · step · pixel_to_position"]
+        SIM["Simulator<br/>关节重排 · _OPT_TO_RAX_CAM 变换 · 16 帧分块"]
+        CV["convert_to_revo2_50d<br/>列正交化转前两行 rot6d + closure_to_revo2(12d)"]
+        HB <--> SIM
+        SIM --> CV
+    end
+    subgraph Server["HomeParty 纯底层服务端 · agent_lowlevel.py"]
+        KV["rax.json KV 观测配对<br/>拆解关节/Revo2 力矩/局部四元数 + 三路 RGB-D"]
+        PM["PartyMimic (partymimic-g1-revo2-50d)<br/>MuJoCo 500 Hz · BrainCo Revo2 Touch"]
+        KV <--> PM
+    end
+    GW <-->|审计写入 rax_mcp.jsonl| HB
+    SIM <-->|LowLevelRobot · policy_key| KV
+    CV -->|POST /v1/act · ref50_chunk (at_tick)| PM
+`} />
+
+### 进程内 `FormalMCP` 暴露的工具面
+
+`Adapter.tools()` 对继承自上游 `HumanoidBackend.tools()` 的列表做白名单过滤，严格仅开放以下零特权工具（在 `rgb_only` 会话下，依赖深度的几何反投影会自动受限于当前观测档位）：
+
+| MCP 工具名 | 上游常量 | 输入参数与行为说明 |
+| --- | --- | --- |
+| `status` / `humanoid_status` | `tools.STATUS` | 返回当前 `step_id`、控制器 `partymimic-g1-revo2-50d`、灵巧手型号 `"BrainCo Revo2 Touch"`、三路相机名 `["cam_front", "cam_left_wrist", "cam_right_wrist"]` 与 `observation_profile` |
+| `humanoid_observe` | `tools.OBSERVE` | 读取同帧本体状态、12 维 Revo2 角度/角速度/电机力矩、骨盆局部四元数，并以 PNG 图像附件形式返回三路 RGB 与三路深度图及深度统计摘要 |
+| `humanoid_pixel_to_position` | `tools.PIXEL_TO_POSITION` | 校验 `observation_step_id == current step_id`（拒绝跨拍陈旧像素点），在指定相机（默认 `cam_front`，支持左右腕相机）上取 `(2r+1)×(2r+1)` 窗口深度反投影出骨盆系 `position_pelvis_m` 与重力水平系 `position_level_m` |
+| `humanoid_step` | `tools.STEP` | 接收 `N × 40` 的上游 `semantic40` 序列，校验并无损转换为 `N × 50` 的 Revo2 `ref50_chunk`，按最多 16 帧一段提交考场并返回末帧观测与实际执行拍数 |
+
+## `rax` 专属 KV 观测配置与字段映射
+
+为了让 RAX 直接拿到拆解好的关节数组、手指力矩和按相机命名的标定字典，无需在客户端反复硬编码切片，考场为其提供内置配置 `homeparty_eval/tracks/configs/observations/rax.json`：
+
+```json
+{
+  "agent_profile": "rax",
+  "fields": [
+    "description",
+    "body_qpos",
+    "body_qvel",
+    "pelvis_omega",
+    "projected_gravity",
+    "hand_qpos",
+    "hand_qvel",
+    "hand_torque",
+    "pelvis_imu_local",
+    "reference_anchor"
+  ],
+  "cameras": {
+    "head": { "role": "cam_front", "rgb": true, "depth": true, "calibration": true },
+    "left_wrist": { "role": "cam_left_wrist", "rgb": true, "depth": true, "calibration": true },
+    "right_wrist": { "role": "cam_right_wrist", "rgb": true, "depth": true, "calibration": true }
+  },
+  "key_map": {
+    "body_qpos": "robot/body_qpos",
+    "body_qvel": "robot/body_qvel",
+    "pelvis_omega": "robot/pelvis_omega",
+    "projected_gravity": "robot/projected_gravity",
+    "hand_qpos": "robot/hand_qpos",
+    "hand_qvel": "robot/hand_qvel",
+    "hand_torque12": "robot/hand_torque",
+    "pelvis_quat_local_wxyz": "robot/pelvis_quat_local_wxyz",
+    "pelvis_yaw_rad": "robot/pelvis_yaw_rad",
+    "pelvis_yaw_deg": "robot/pelvis_yaw_deg",
+    "reference_anchor_local": "robot/reference_anchor_local",
+    "cam_front_calibration": "view/camera/head",
+    "cam_left_wrist_calibration": "view/camera/left_wrist",
+    "cam_right_wrist_calibration": "view/camera/right_wrist"
+  },
+  "include_meta": true
+}
+```
+
+### 源键到 RAX `Simulator.observe()` 数据包的逐项对齐
+
+`Simulator.observe()` 将 HomeParty 返回的配对观测字典组装为上游 `HumanoidBackend` 期望的精确内存结构：
+
+| HomeParty 配对键 | RAX `packet` 目标路径 | 适配与坐标系对齐处理 |
+| --- | --- | --- |
+| `tick`, `sim_time_s` | `step_id`, `sim_time_s` | 50 Hz 控制帧号（用于 `pixel_to_position` 陈旧帧校验）与仿真秒数 |
+| `pelvis_quat_local_wxyz` | `proprio.root_orientation_world_wxyz` | 相对开局水平朝向的骨盆四元数 `[w, x, y, z]`（保留俯仰、横滚与相对水平偏航角，严格抹除世界绝对 XY 位置） |
+| `body_qpos`, `body_qvel` | `proprio.joint_positions_rad`, `proprio.joint_velocities_rad_s` | 按关节名称字典从 HomeParty 顺序重排对齐到上游 `g1.JOINT_NAMES`（29 维标准顺序） |
+| `hand_qpos`, `hand_qvel`, `hand_torque12` | `proprio.hand_state` | 标记 `hand_model: "BrainCo Revo2 Touch"`，填入 12 个主动手指关节名（`REVO2_ACTIVE_JOINTS_12`）、弧度位置 `positions_rad`、角速度 `velocities_rad_s` 以及实测电机力矩 `applied_torque_Nm` |
+| `/v1/image` & `/v1/depth`（`head`, `left_wrist`, `right_wrist`） | `cam_front`, `cam_left_wrist`, `cam_right_wrist` 及 `<cam>_depth_m` | 三路 224×224 RGB 解码为 `uint8` 数组；三路 16-bit 毫米深度 PNG 经 `_decode_depth_png_m` 转为米制 `float32` 矩阵（`0` 为无效深度） |
+| `cam_*_calibration`（`view/camera/*`） | `camera_intrinsics[cam]`, `camera_poses[cam]` | 填入 3×3 内参矩阵 `K` 与骨盆系（`frame: "pelvis"`）相机外参，并执行光学系到 RAX 相机轴的正交变换 |
+
+### 相机坐标系正交变换（Optical → RAX Camera Frame）
+
+HomeParty 服务端输出的 `optical_rotation_pelvis` 采用标准计算机视觉**光学坐标系**（`+X` 向右、`+Y` 向下、`+Z` 沿光轴向前），而上游 RAX 的 `tools.pixel_to_pelvis` 采用机器人学**前左上相机系**（`+X` 沿光轴向前、`+Y` 向左、`+Z` 向上）。`actions.py` 通过右乘固定正交矩阵 `_OPT_TO_RAX_CAM` 完成精确轴系转换后再转为 `[w, x, y, z]` 四元数：
+
+```python
+# Optical (+X right, +Y down, +Z forward) -> RAX camera (+X forward, +Y left, +Z up)
+_OPT_TO_RAX_CAM = np.array([
+    [0.0, -1.0, 0.0],
+    [0.0,  0.0, -1.0],
+    [1.0,  0.0,  0.0],
+], dtype=np.float64)
+
+R_rax = R_opt @ _OPT_TO_RAX_CAM
+```
+
+同时，上游原始 `_pixel_to_position` 仅默认读取前视单相机；本适配器重写了 `Adapter._pixel_to_position`，支持在 `arguments["camera"]` 中传入 `cam_front`、`cam_left_wrist` 或 `cam_right_wrist`，使手眼近距操作时可以直接在左右腕部深度图上选点反投影。
+
+## `semantic40 → ref50_chunk` 底层动作转换
+
+上游 RAX 的 `humanoid_step` 工具接收形状为 `(N, 40)` 的 `semantic40` 动作矩阵，而 HomeParty 的 `g1-revo2-3cam` 底层控制器 `partymimic-g1-revo2-50d` 接收形状为 `(M, 50)` 的 `ref50_chunk`。`convert_to_revo2_50d` 与 `Simulator.request("chunk_step", ...)` 按以下四步完成无损映射与分块下发：
+
+1. **旋转矩阵列向量转前两行 `root_rot6d`**：上游 `semantic40[:, 3:9]` 按 `(3, 2)` 交错存放骨盆旋转矩阵的**前两列** `a, b`；适配器先调用 `g1.validate_actions(rows)` 校验输入，再对 `a, b` 执行 Gram-Schmidt 单位正交化（范数小于 `1e-6` 的退化旋转在发送前直接拒绝，保证零部分执行），由 `[a, b, a × b]` 重建完整正交矩阵后取其**前两行**展平为 HomeParty `PartyMimic` 所需的 6 维行主序表示。
+2. **29 个身体关节按名称对齐**：按 `[9 + g1.JOINT_NAMES.index(n) for n in homeparty_joints]` 将 RAX 关节序重排为当前考场 `capabilities()["joints"]` 的精确顺序。
+3. **双手标量闭合度映射为 12 维 BrainCo Revo2 Touch 弧度目标**：上游 `semantic40[:, 38:40]` 给出 `[left_closure, right_closure]`（`0.0` 张开，`1.0` 闭合）。适配器调用 `homeparty_env.revo2_synergies.closure_to_revo2`，在 Revo2 的 `POSES_6["open"]` 与 `POSES_6["power_close"]` 标定姿态间插值生成 12 个非负主动手指关节角，拼接在切片 `[38:50]`。
+4. **16 帧分块、锚点锁高与局部系转换**：将整段 `N × 50` 轨迹按最多 **16 帧（0.32 s）** 切分为子块。每块发送前先调用 `robot.observe()` 核验 `obs["tick"] == self.step_id`（若帧号漂移立即抛出 `RuntimeError("stale semantic40 reference")`），将块内 `root_xy` 置零、`root_z` 锁定为当前 `obs["reference_anchor_local"][2]`，经 `to_local(block, self.anchor)` 转为相对上一锚点的局部系增量后，以 `POST /v1/act`（`mode="ref50_chunk"`, `root_frame="local"`, `at_tick=self.step_id`）原子下发。
+
+<Diagram lang="zh" title="40 帧 semantic40 序列按 16 + 16 + 8 分块下发时序" chart={`
+sequenceDiagram
+    participant R as RAX (FormalMCP / AgentRunner)
+    participant A as Simulator (actions.py)
+    participant S as agent_lowlevel (PartyMimic 50d)
+    R->>A: humanoid_step(actions=[40 x 40 semantic40])
+    A->>A: convert_to_revo2_50d -> [40 x 50] (校验旋转 + 关节重排 + Revo2 12d)
+    loop 按 16 帧切片：块 [0:16], [16:32], [32:40]
+        A->>S: GET /v1/observe (核验 tick == step_id，读取 anchor_z)
+        S-->>A: tick, reference_anchor_local
+        A->>A: to_local(block, self.anchor)
+        A->>S: POST /v1/act (mode=ref50_chunk, chunk, at_tick=step_id)
+        S-->>A: 新 tick 与执行回执
+        A->>A: 更新 self.anchor 与 self.step_id
+    end
+    A-->>R: executed_steps=40, requested_steps=40 + 末帧多相机观测
+`} />
+
+## 适配记录与源码对照
+
+以下汇总上游 RAX 模块与 HomeParty 本地适配文件的对应关系及改动原因：
+
+| 上游 RAX 依据（`5d39d24`） | HomeParty 的适配改动与原因 | 本地实现路径 |
+| --- | --- | --- |
+| `services.humanoid.backend.HumanoidBackend` 与 `services.humanoid.robot` (`g1`) | 继承 `HumanoidBackend` 复用其消息打包与状态协议；将上游 40 维 Dex3/二值闭合的 `semantic40` 转换为 50 维 `partymimic-g1-revo2-50d`（BrainCo Revo2 Touch 12 主动关节），移除 `cuRobo` 依赖 | `policy/agent/rax/robots/homeparty/actions.py` |
+| `services.humanoid.tools`（`OBSERVE`, `STEP`, `PIXEL_TO_POSITION`, `STATUS`） | 保留上游工具名与 schema；将机载视觉从前视单相机扩展到 `cam_front`、`cam_left_wrist`、`cam_right_wrist` 三路 224×224 RGB-D，并用 `_OPT_TO_RAX_CAM` 对齐相机坐标轴 | `policy/agent/rax/robots/homeparty/actions.py` |
+| `services.controller.gateway.Gateway`、`Contract` 与 `FormalMCP` | 固定 `Contract(phase="isolated", benchmark="humanoid", external_perception=False)`，禁用外部感知扣费函数，将全部工具调用脱敏写入 `output/rax_mcp.jsonl` 供赛后审计 | `policy/agent/rax/robots/homeparty/actions.py` |
+| 上游本体与传感器状态读取 | 通过 `rax.json` KV 观测预设直接配对拆解后的身体关节、12 维 Revo2 角度/角速度/电机力矩（`applied_torque_Nm`）、局部骨盆四元数及三路相机标定 | `homeparty_eval/tracks/configs/observations/rax.json` |
+| 会话生命周期、墙钟看门狗与双钥客户端校验 | 封装 `PolicySpec` 与 `Robot.bind()`，在进入策略前核验 `g1-revo2-v1` 能力指纹、种子与 `obs_config`，记录每次底层 `/v1/act` 至 `output/actions.jsonl` | `policy/agent/rax/__init__.py`、`policy/agent/_homeparty/runtime.py` |
+
+## 无模型探针验证与运行核对
+
+在接入真实大模型或 `AgentRunner` 迁移包前，可使用 `policy/agent/rax/robots/homeparty/probe.py` 在不消耗任何 API Token 的情况下走通完整的 `FormalMCP → Gateway → HumanoidBackend → convert_to_revo2_50d → DualKeySimServer → PartyMimic` 闭环。探针先调用一次 `humanoid_observe`，随后分别发送 40 拍右手闭合（`closed=1`）与 40 拍右手张开（`closed=0`），共计推进 80 拍（1.60 s @ 50 Hz）：
+
+```python
+from pathlib import Path
+from policy.agent._homeparty import connect
+from policy.agent.rax.robots.homeparty.probe import probe
+
+with connect(
+    "rax",
+    "runs/rax_probe/sim/session.json",
+    Path("runs/rax_probe/rax_out"),
+    task="press_button",
+    episode=0,
+    horizon=2201,
+    hw_config="g1-revo2-3cam",
+    obs_config="rax",
+    renderer="mujoco",
+    depth=True,
+) as adapter:
+    path_summary = probe(adapter)
+    print(path_summary)
+```
+
+一次合规的 RAX 运行结束后，按以下四项核对落盘证据：
+
+- **观测与硬件契约**：检查考场输出目录 `sim/result.json` 中的 `embodiment_id == "g1-revo2-v1"`、`hand == "revo2"`、`controller == "partymimic-g1-revo2-50d"`、`obs_profile == "rgbd"`，以及 `obs_config_sha256` 与 `rax.json` 一致。
+- **MCP 网关审计**：检查策略输出目录 `rax_out/rax_mcp.jsonl`，确认仅出现授权的 `status`、`humanoid_status`、`humanoid_observe`、`humanoid_pixel_to_position` 与 `humanoid_step` 事件，无任何 `gemini_generate` 或外部感知调用。
+- **底层分块轨迹记录**：检查 `rax_out/actions.jsonl` 与考场 `sim/result.json` 的 `requests` 列表。以 80 拍探针为例，应精确看到 6 条 `mode == "ref50_chunk"` 请求（起始帧依次为 `0, 16, 32, 40, 56, 72`，块长依次为 `16, 16, 8, 16, 16, 8`）以及最后 1 条 `at_tick == 80` 的 `mode == "finish"` 请求。
+- **物理轨迹与 Revo2 手指响应**：加载 `sim/trajectory.npz`，确认 `qpos` 共记录 81 帧有限浮点数（初态 + 80 拍），且前 40 拍与后 40 拍在右侧 6 个 BrainCo Revo2 Touch 主动手指关节目标上分别达到 `POSES_6["power_close"]` 与返回 `POSES_6["open"]`。

@@ -1,0 +1,141 @@
+---
+title: "HomeParty Agent Integration Guide"
+description: "Unified 50 Hz pure low-level zero-privilege boundary, integrated dual-track baselines, BrainCo Revo2 Touch dual-embodiment hardware configs, and KV observation pairing."
+---
+
+<Overview lang="en" />
+
+The HomeParty Agent evaluation stack implements a unified pure low-level protocol (`agent-lowlevel-v2`). Underlying physics runs in **MuJoCo at 500 Hz** while policy control and observation delivery run in lockstep at **50 Hz** (10 physics substeps per control tick). Scored main-board evaluations use the **`rp_simkit` (OVRTX 0.7)** renderer (`mujoco` is supported for local headless verification).
+
+For a concrete native baseline walkthrough, jump directly to **[RAX Integration Guide](/en/docs/homeparty/rax)** in the Baseline Library.
+
+<Callout type="warn">
+HomeParty's evaluation server exposes **zero high-level action primitives** (`walk`, `ee`, `hand`, `posture`, `joints`, `hold`, and server-side IK/motion planning are completely removed) and **zero Unitree Dex3 legacy hands**. Every Coding Agent and RUA baseline commands the frozen 50 Hz `PartyMimic` whole-body tracker directly with **BrainCo Revo2 Touch** references (`ref50_chunk` on G1, `ref49_chunk` on RP1).
+</Callout>
+
+## Evaluation Paradigms & Blind-Exam Success Criteria
+
+HomeParty supports both `zero_shot` evaluation and same-task `rsi` (`explored`) evaluation. Seeds are strictly partitioned: development episodes `0–99`, public evaluation episodes `6000–6019`, and RSI practice episodes `>= 10000`.
+
+| Paradigm | Practice vs. Exam | Exam Input State | Lifecycle Operations |
+| --- | --- | --- | --- |
+| Zero-shot (`zero_shot`) | Skips practice; each evaluation seed starts in a fresh isolated sandbox | Baseline policy or clean workspace | `finish` only |
+| RSI (`rsi` / `explored`) | Practices on `>= 10000` training seeds, seals workspace SHA-256 via `submit_experience`, then runs isolated per-seed exams | Frozen read-only workspace verified against SHA-256 manifest | Playground: `done`, `give_up`, `reset`, `submit_experience`; Exam: `finish` |
+
+**Blind-Exam Success Criteria (`strict_success`)**
+
+An exam episode counts as a strict success only when all three conditions hold:
+
+- The policy actively calls **`finish`** within `horizon_ticks` and the wall-clock budget based solely on public onboard observations.
+- The terminal scene state passes the frozen physical `PolicyJudge` (`task_success == true`).
+- The robot never falls (`fell == false`) and incurs no disqualifying collision (`collision_ok == true`).
+
+## Integrated Baselines [#baselines]
+
+HomeParty maintains two Agent evaluation tracks: **Track 1 (Pure Low-Level General Coding Agents)** and **Track 2 (Embodied Robot Use Agents / RUAs)**.
+
+### Track 1: Pure Low-Level Coding Agent Baselines
+
+Located in `homeparty_eval/tracks/coding_agents/`. Each episode runs inside an empty temporary workspace populated only with zero-privilege static files (`robot.json`, `g1_model.py` / `robot_model.py`, `robot_interface.md`, and `obs/`) and connects to an in-host loopback Streamable-HTTP MCP server (`lowlevel_mcp.py`) exposing strictly 3 tools.
+
+| Baseline | CLI & Transport | Default Model & Effort | Sandbox Isolation | Exposed MCP Tools (3 Only) | Default Obs Config |
+| --- | --- | --- | --- | --- | --- |
+| **Codex + GPT-6.3** | `codex exec --json` over Streamable-HTTP MCP | `gpt-6.3` (`--effort high`) | `--sandbox workspace-write`, `project_doc_max_bytes=0`, `--skip-git-repo-check` | `observe(keys=...)`, `step_ref50` (`step_ref49` on RP1), `finish` | `coding_agent` |
+| **Antigravity + Gemini Neon** | `agy acp` (stdio JSON-RPC 2.0 ACP) over Streamable-HTTP MCP | `gemini-4-neon` (`--effort xhigh`) | Isolated `--cd` session directory with single `homeparty` MCP mount | `observe(keys=...)`, `step_ref50` (`step_ref49` on RP1), `finish` | `coding_agent` |
+| **Claude Code + Opus 5.6** | `claude -p --output-format stream-json` over Streamable-HTTP MCP | `claude-opus-5-6` (`--effort high`) | `--strict-mcp-config`, `--setting-sources ""` blocking host plugins/memory | `observe(keys=...)`, `step_ref50` (`step_ref49` on RP1), `finish` | `coding_agent` |
+
+### Track 2: Embodied RUA Baselines
+
+Located in `policy/agent/` and `homeparty_eval/examples/rua_adapters/`. All Track 2 baselines share `policy.agent._homeparty.connect(name, ...)` for dual-key isolation, capability verification, wall-clock enforcement, and `actions.jsonl` auditing, while receiving tailored KV observation presets.
+
+| Baseline | Pinned Upstream Repo & Commit | Active Upstream Modules | Low-Level Action Mapping | Tailored Obs Preset (`--obs-config`) | Status & Reference |
+| --- | --- | --- | --- | --- | --- |
+| **[RAX](/en/docs/homeparty/rax)** | [`robot-agent-exploration/rax @ 5d39d24`](https://github.com/robot-agent-exploration/rax/tree/5d39d245d30e5ef36a7f53602c35465fab1f6534) | `HumanoidBackend`, `Gateway`, `FormalMCP`, `Contract`, `AgentRunner` + transfer `bundle` | 40-d `semantic40` → joint reorder + column-to-row `rot6d` + `closure_to_revo2` (12-d) → 16-tick chunked `ref50_chunk` | `rax` (decomposed `body_qpos`/`qvel`, 12-d Revo2 pos/vel/`hand_torque12`, local pelvis quat, 3-cam RGB-D & `cam_*_calibration`) | Ready on G1 + Revo2; see **[Page 2: RAX](/en/docs/homeparty/rax)** |
+| **Open-RUA (`direct`)** | [`Open-RUA/uni-robot-agent @ 96c72ba`](https://github.com/Open-RUA/uni-robot-agent/tree/96c72ba9dc6f840deac8ff5cba001c91f4100bd2) | Upstream `Session`, `EnvironmentService`, `HomePartyDeviceBackend`, `HomePartyDirectTools` (zero `hybrid` / `actor_act`) | Direct 1..250-row 50 Hz `step_ref50` (G1) or `step_ref49` (RP1) chunks with `observe()` lost-reply reconciliation | `openrua` (`state88` / `state86`, `hand_torque12`, `pelvis_quat_local_wxyz`, `pelvis_yaw_deg`, `reference_anchor_local` + 3-cam RGB-D) | Ready on both **G1 and RP1** Revo2 embodiments |
+| **HITCH** | [`Axellwppr/HITCH @ 275afdf`](https://github.com/Axellwppr/HITCH/tree/275afdf06c8b9ac6e3a3e17afeeec0d2ae0b2e88) | Upstream `Episode`, `_converse`, `Tools.run`, `parse_request` (`perceive`, `execute`, `finish`) | Client-side Frame-O trajectory generation → 50 Hz PartyMimic + Revo2 reference chunks (zero server high-level ops) | `hitch` (`body_qpos`/`qvel`, `hand_qpos`, `pelvis_quat_local_wxyz`, `pelvis_yaw_deg`, `reference_anchor_local`, `cameras_local` + 3-cam RGB-D) | Tailored `hitch` KV preset ready; client-side low-level motion integrated in Track 2 |
+
+## Component Architecture & Dual-Key Isolation
+
+<Diagram lang="en" title="Dual-Track Pure Low-Level Process and Sandbox Boundary" chart={`
+flowchart TB
+    O["Evaluation Owner · manager_key<br/>wbc_session_manager / coding_agents.runner"]
+    subgraph S["Evaluation Server · agent_lowlevel.py"]
+        CFG["HardwareConfig + AgentObsConfig<br/>Embodiment & KV Grant Ceiling"]
+        HTTP["DualKeySimServer<br/>/v1/observe · /v1/read · /v1/image · /v1/depth · /v1/act"]
+        SIM["MuJoCo 500 Hz · PartyMimic 50 Hz<br/>G1 ref50 / RP1 ref49 + BrainCo Revo2 Touch"]
+        J["Frozen PolicyJudge<br/>result.json · trajectory.npz"]
+        CFG --> HTTP
+        HTTP <--> SIM
+        SIM --> J
+    end
+    SDK["LowLevelRobot SDK · policy_key only"]
+    subgraph T1["Track 1: Coding Agent Sandbox"]
+        MCP["lowlevel_mcp.py<br/>observe · step_ref50|49 · finish"]
+        WS["Isolated Workspace<br/>robot.json · g1_model.py · robot_interface.md · obs/"]
+        CA["Codex / Antigravity / Claude Code"]
+        MCP <--> CA
+        WS <--> CA
+    end
+    subgraph T2["Track 2: Embodied RUA Adapters"]
+        RA["RAX (HumanoidBackend / FormalMCP)<br/>Open-RUA (Direct Session) · HITCH"]
+    end
+    O -->|Spawn & collect receipt| S
+    HTTP <-->|JSON + 16-bit Depth PNG + RGB PNG| SDK
+    SDK <--> MCP
+    SDK <--> RA
+`} />
+
+## Hardware Config & Dual Embodiments [#hardware-config]
+
+Select the hardware configuration at startup via `--hw-config` (`homeparty_eval/tracks/configs/hardware/`). Both presets equip dual **BrainCo Revo2 Touch** 12-active-DoF hands and **3 onboard 224×224 RGB-D cameras** (`head`, `left_wrist`, `right_wrist`).
+
+| Field | `g1-revo2-3cam` (Default) | `rp1-revo2-3cam` |
+| --- | --- | --- |
+| Preset File | `configs/hardware/g1_revo2_3cam.json` | `configs/hardware/rp1_revo2_3cam.json` |
+| Platform & Embodiment ID | `g1/mujoco` · `g1-revo2-v1` | `rp1/mujoco` · `rp1-revo2-v1` |
+| Body DoF (`body_dim`) | 29 (12 leg + 3 waist + 14 arm) | 28 (12 leg + 2 waist + 14 arm) |
+| Dexterous Hands (`hand`) | **BrainCo Revo2 Touch** (12 active DoF + 10 mimic equalities) | **BrainCo Revo2 Touch** (12 active DoF + 10 mimic equalities) |
+| Onboard Cameras (224×224) | `head`, `left_wrist`, `right_wrist` | `head`, `left_wrist`, `right_wrist` |
+| Packed State & Finger Torque | `state88` (88-d) + `hand_torque12` (`[-2.8, 2.8] N·m`) | `state86` (86-d) + `hand_torque12` (`[-2.8, 2.8] N·m`) |
+| Controller & Action Mode | `partymimic-g1-revo2-50d` · **`ref50_chunk`** (`step_ref50`) | `partymimic-rp1-revo2-49d` · **`ref49_chunk`** (`step_ref49`) |
+
+Each 50 Hz row is `[0:3] root_xyz_m`, `[3:9] root_rot6d` (first two rows of the 3×3 rotation matrix, row-major), `[9:38]` 29 G1 body joints (or `[9:37]` 28 RP1 body joints) in radians, and `[-12:]` 12 active BrainCo Revo2 Touch finger targets in radians (`left6 + right6`, non-negative `[0, hi]`).
+
+## KV Observation Config & Pairing [#kv-observation]
+
+Modeled after **RoboRSIBench**, `homeparty_eval/tracks/agent_configs.py` separates the zero-privilege **canonical KV namespace** (`exam/*`, `robot/*`, `view/*`, `sensor/*`) from per-agent **`key_map` pairing** and enforces **fail-closed HTTP 403** (`ObservationPermissionError`) on any unauthorized field, camera, or depth channel.
+
+<Diagram lang="en" title="From Canonical KV Grant Ceiling to Key-Map Pairing & Selective Reads" chart={`
+flowchart TD
+    A["Zero-Privilege Canonical KV Pool<br/>exam/* · robot/* · view/* · sensor/*"] --> B["AgentObsConfig<br/>fields + cameras channel whitelist"]
+    B --> G["Session Grant Ceiling<br/>obs_config.available_keys"]
+    G --> M["Default GET /v1/observe<br/>Projected via key_map"]
+    G --> C{"Selective POST /v1/read(keys)<br/>or /v1/image · /v1/depth"}
+    C -->|All keys authorized| R["Return same-tick KV payload"]
+    C -->|Any key or channel unauthorized| X["Fail-Closed Batch Rejection<br/>HTTP 403 ObservationPermissionError"]
+    style R fill:#e0f5ed,stroke:#489b82
+    style X fill:#fff1df,stroke:#c58a45
+`} />
+
+### Quick Start Commands
+
+```bash
+# List all built-in hardware presets, observation presets, and canonical KV keys
+python -m homeparty_eval.tracks.agent_configs --list
+
+# Run Track 1 Codex on G1 + Revo2 + 3-cam RGB-D
+python -m homeparty_eval.tracks.coding_agents.runner \
+  --agent codex --model gpt-6.3 --effort high \
+  --hw-config g1-revo2-3cam --obs-config coding_agent \
+  --task press_button --episodes 6000-6004 \
+  --out-root runs/track1/codex_g1
+
+# Switch to RP1 + Revo2 with selective KV subset and custom key-value pairing
+python -m homeparty_eval.tracks.coding_agents.runner \
+  --agent antigravity --model gemini-4-neon --effort xhigh \
+  --hw-config rp1-revo2-3cam --obs-config coding_agent \
+  --obs-keys tick,body_qpos,hand_qpos,hand_torque12,reference_anchor_local,sensor/head/rgb,sensor/head/depth,view/camera/head \
+  --obs-pair finger_angles=robot/hand_qpos --obs-pair finger_torques=robot/hand_torque \
+  --task press_button --episodes 6000 \
+  --out-root runs/track1/agy_rp1_custom_kv
+```
